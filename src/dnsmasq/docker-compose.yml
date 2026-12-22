@@ -1,0 +1,235 @@
+# ============================================================
+# dnsmasq 2.93 for TOS 7 (#1068)
+# - Upstream image definition: https://github.com/dockur/dnsmasq
+#   (MIT, see upstream-LICENSE.txt; GitHub API agrees, license.md
+#   itself settles it: standard MIT text, 1,036 B, sha256
+#   508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1).
+#   NOTE on the daemon licence: the dockur wrapper is MIT, but the
+#   dnsmasq daemon inside the image (by Simon Kelley,
+#   thekelleys.org.uk) is GPL version 2 or version 3 at the user's
+#   discretion. The image label says only "MIT"; this package
+#   discloses both (license_name "MIT AND GPL-2.0-only OR
+#   GPL-3.0-only", .lang descript, research §2).
+# - Image: dockurr/dnsmasq:2.93 on Docker Hub (author namespace).
+#   Measured via the Hub + registry APIs on 2026-12-22: amd64
+#   5,477,112 B
+#   sha256:2067f17b31ace4e3fff2a6e341aef98cbc91be8c7c282e5c1225a160dd3754f5,
+#   arm64 5,902,260 B
+#   sha256:60ac4af0125b5eeea18a8891135ddc88d6e67670ce1aff489a34295edd795f80;
+#   manifest index sha256:b40fbaa3a9c3742d5943a4bec789dabc6c5c932b2db76a4e052c84f0b8d173a2.
+#   Tag 2.93 matches GitHub release v2.93-r0 (2026-08-20); it is the
+#   latest release (no 2.94 exists yet; dnsmasq 2.93 released
+#   2026-06-04). The version tag 2.93 is pinned; latest is prohibited.
+# - License: MIT (wrapper) AND GPL-2.0-only OR GPL-3.0-only (daemon).
+#   No commercial carve-out / BSL / SSPL.
+# - Single container, one port number: 53 inside, 19683 on the NAS,
+#   TCP and UDP (DNS needs both on the same port). No web UI: point
+#   clients at <NAS>:19683 as their DNS server
+#   (dig @<NAS> -p 19683 example.com). Port 67/udp is exposed by the
+#   image but NOT published: this package is DNS-only, no DHCP
+#   (no dhcp-range, no NET_ADMIN / NET_RAW, no host network).
+#   The x-app-meta web port is 19683 with protocol http, following
+#   the minecraft #1026 / mumble #1027 precedent for apps with no
+#   web UI (the TOS Open link is plain HTTP because the port serves
+#   the DNS protocol, not a website; disclosed in .lang).
+# - Data: /data holds dnsmasq.conf (generated on first start from
+#   DNS1-DNS4 / CACHE_SIZE / DOMAIN_NEEDED / LOG_QUERIES, or kept
+#   as the operator edited it) and nothing else stateful: DNS-only
+#   dnsmasq writes no lease file and no pid file (foreground mode).
+#   /etc/dnsmasq.d is an appdata subfolder for the operator's own
+#   *.conf extensions (e.g. address=/server.lan/192.168.1.10).
+# - Non-root: the image runs as root by default (no USER in the
+#   image config) and its stock entrypoint (/usr/bin/dnsmasq.sh,
+#   set -Eeuo pipefail) CANNOT run non-root: when /etc/dnsmasq.conf
+#   is missing it copies the template to /etc/dnsmasq.custom, and
+#   /etc is root-owned, so as uid 1000 it dies with EACCES before
+#   dnsmasq ever starts. The stock entrypoint also hardcodes the
+#   /etc paths, so it cannot be reused with a writable config dir.
+#   This package therefore runs an inline wrapper (bash) that
+#   re-implements the stock entrypoint's config generation
+#   (same DNS1-DNS4 / CACHE_SIZE / DOMAIN_NEEDED / LOG_QUERIES
+#   semantics, same has_global_server rule) into the appdata
+#   config file and then execs the dnsmasq binary directly under
+#   /sbin/tini (the image's own init, for reaping + signals).
+#   No capabilities are added, no privileged, no host network,
+#   no docker.sock, no devices. Binding port 53 as uid 1000 needs
+#   CAP_NET_BIND_SERVICE, which is in Docker's default capability
+#   set (no cap_drop is declared here); see research §4 and the
+#   bootcheck Phase G note for the harness limitation.
+#   The generated config deliberately omits user=/group= (the
+#   daemon stays uid 1000 the whole time), omits dnssec (so the
+#   Oct 2026 DNSSEC CVE-2026-149676 does not apply), and never
+#   contains dhcp-range (the wrapper refuses to start if an active
+#   dhcp-range line is found in the config or in dnsmasq.d).
+# - Auth (S4): there are no accounts and no password — DNS has no
+#   authentication. Anyone who can reach the port can use this DNS
+#   server, so keep it on a trusted LAN and never expose it
+#   directly to the internet. Disclosed in all 26 langs.
+# - External calls (C8): NO telemetry, no update check. The only
+#   outbound traffic is the DNS queries this server forwards to
+#   the upstream resolvers you configure (DNS1-DNS4, Cloudflare
+#   1.0.0.1 / 1.1.1.1 by default). The server itself initiates no
+#   other connection. Disclosed in .lang.
+# - /tmp is intentionally NOT bind-mounted: the image's own /tmp
+#   stays writable and is usable for the live-dir fallback.
+# - Healthcheck: the image ships none, so compose defines one:
+#   busybox nslookup (present in Alpine's default binaries) asks
+#   the server for dnsmasq-healthcheck.test, a name the generated
+#   config answers locally with address=/dnsmasq-healthcheck.test/
+#   127.0.0.1 — a real DNS query answered by the daemon, needing
+#   no upstream internet. This is the same shape as mumble's
+#   /dev/tcp probe (no HTTP endpoint, no curl in the probe path).
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: dockurr/dnsmasq:2.93
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+      - DNS1=1.0.0.1
+      - DNS2=1.1.1.1
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/dnsmasq.d:/etc/dnsmasq.d
+    ports:
+      - "19683:53"
+      - "19683:53/udp"
+    healthcheck:
+      test: ["CMD-SHELL", "nslookup dnsmasq-healthcheck.test 127.0.0.1"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1068.md section 4).
+    # Runs as uid 1000. The stock entrypoint cannot run non-root
+    # (it writes /etc/dnsmasq.custom), so this wrapper re-implements
+    # its config generation into the appdata config file and then
+    # execs the dnsmasq binary directly under tini. It only adds:
+    # (a) the /data probe with a live-dir fallback for the D18
+    # review-lab state (appdata created root-owned), (b) a
+    # dhcp-range guard (DHCP is out of scope for this package),
+    # (c) a DNSMASQ_PORT override used only by the bootcheck
+    # harness (the package always uses 53).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/bash
+      - -c
+      - |
+        #!/bin/bash
+        # dnsmasq 2.93 inline entrypoint.
+        # Stock order (/usr/bin/dnsmasq.sh, set -Eeuo pipefail):
+        # if /etc/dnsmasq.conf is missing, copy the template to
+        # /etc/dnsmasq.custom and append server=/cache-size=/
+        # domain-needed/log-queries lines from DNS1-DNS4 etc.,
+        # then exec dnsmasq --conf-file=$conf --keep-in-foreground
+        # --log-facility=- --no-resolv. That copy targets /etc,
+        # which uid 1000 cannot write, so the stock script is
+        # unusable non-root and this wrapper reproduces it with
+        # the config file in the appdata folder instead.
+        set -eu
+        export HOME=/tmp
+        # DATA probe: the review lab creates appdata root-owned
+        # (D18 pattern), so fall back to a live dir under /tmp
+        # when /data is not writable. On a normal install /data
+        # is used.
+        if touch /data/.wprobe 2>/dev/null; then
+          rm -f /data/.wprobe
+          DATA=/data
+          LIVE=0
+        else
+          DATA=/tmp/dnsmasq-live
+          LIVE=1
+          mkdir -p "$$DATA"
+          # Take in a readable existing config first, so an
+          # upgrade keeps the operator's edits. cp -r (not -a)
+          # so ownership is not preserved: as uid 1000, cp -a
+          # would fail trying to chown to root. Re-add write
+          # permission right after (HabitTrove trap: a 555
+          # source would make the live dir read-only).
+          if [ -r /data/dnsmasq.conf ] && [ ! -e "$$DATA/dnsmasq.conf" ]; then
+            cp -r /data/dnsmasq.conf "$$DATA/dnsmasq.conf" 2>/dev/null || true
+          fi
+          chmod -R u+w "$$DATA"
+        fi
+        export DATA
+        # Config file: keep the operator's file when it exists
+        # (same as upstream: a custom /etc/dnsmasq.conf makes
+        # DNS1-DNS4 ignored). Generate it only on first start,
+        # mirroring the stock entrypoint's semantics.
+        CONF="$$DATA/dnsmasq.conf"
+        if [ ! -f "$$CONF" ]; then
+          {
+            echo "# dnsmasq.conf generated by the TOS package wrapper"
+            echo "# on first start (upstream dockur/dnsmasq 2.93"
+            echo "# semantics). Edit this file to customise; it is"
+            echo "# kept across restarts and upgrades."
+            echo "port=$${DNSMASQ_PORT:-53}"
+            echo "no-resolv"
+            echo "conf-dir=/etc/dnsmasq.d"
+            echo "address=/dnsmasq-healthcheck.test/127.0.0.1"
+          } > "$$CONF"
+          # Upstream rule: when /etc/dnsmasq.d/*.conf already
+          # defines a global upstream server, DNS1-DNS4 are NOT
+          # added (the operator's server wins).
+          HAS_GLOBAL=0
+          for f in /etc/dnsmasq.d/*.conf; do
+            [ -f "$$f" ] || continue
+            if grep -Eq '^[[:space:]]*server=[[:space:]]*[^/[:space:]]' "$$f"; then
+              HAS_GLOBAL=1
+              break
+            fi
+          done
+          if [ "$$HAS_GLOBAL" = "0" ]; then
+            [ -n "$${DNS1:-}" ] && echo "server=$$DNS1" >> "$$CONF"
+            [ -n "$${DNS2:-}" ] && echo "server=$$DNS2" >> "$$CONF"
+            [ -n "$${DNS3:-}" ] && echo "server=$$DNS3" >> "$$CONF"
+            [ -n "$${DNS4:-}" ] && echo "server=$$DNS4" >> "$$CONF"
+          fi
+          if [ -n "$${CACHE_SIZE:-}" ]; then
+            echo "cache-size=$$CACHE_SIZE" >> "$$CONF"
+          fi
+          enabled() {
+            case "$${1:-}" in
+              Y|y|YES|Yes|yes|TRUE|True|true|1|ON|On|on) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+          if enabled "$${DOMAIN_NEEDED:-}"; then
+            echo "domain-needed" >> "$$CONF"
+          fi
+          if enabled "$${LOG_QUERIES:-}"; then
+            echo "log-queries" >> "$$CONF"
+          fi
+        fi
+        # DHCP guard: this package is DNS-only. A dhcp-range in
+        # the config or in dnsmasq.d would need NET_ADMIN /
+        # NET_RAW + host network, which this package does not
+        # grant, so fail fast with a clear message instead of a
+        # cryptic dnsmasq error.
+        if grep -Eq '^[[:space:]]*dhcp-range=' "$$CONF" 2>/dev/null; then
+          echo "dnsmasq: dhcp-range is set in $$CONF, but this package is DNS-only (no DHCP, no NET_ADMIN). Remove the dhcp-range line." >&2
+          exit 1
+        fi
+        for f in /etc/dnsmasq.d/*.conf; do
+          [ -f "$$f" ] || continue
+          if grep -Eq '^[[:space:]]*dhcp-range=' "$$f" 2>/dev/null; then
+            echo "dnsmasq: dhcp-range is set in $$f, but this package is DNS-only (no DHCP, no NET_ADMIN). Remove the dhcp-range line." >&2
+            exit 1
+          fi
+        done
+        # No user=/group= in the config: the daemon stays uid
+        # 1000 the whole time (no setuid attempt). No dnssec:
+        # DNSSEC validation stays off. --no-resolv matches the
+        # stock entrypoint (never use the container resolv.conf
+        # as an upstream). tini is the image's own init (PID 1
+        # reaping + signal forwarding).
+        exec /sbin/tini -- /usr/sbin/dnsmasq "--conf-file=$$CONF" --keep-in-foreground --log-facility=- --no-resolv
+x-app-meta:
+  web:
+    port: 19683
+    protocol: http
